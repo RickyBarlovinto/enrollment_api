@@ -35,4 +35,13 @@ return [
         ],
     ],
 
+    'admission' => [
+        'api_url' => env('ADMISSION_API_URL'),
+    ],
+
+    'registrar' => [
+        'programs_url' => env('REGISTRAR_PROGRAMS_URL'),
+        'subjects_url' => env('REGISTRAR_SUBJECTS_URL'),
+    ],
+
 ];

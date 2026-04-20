@@ -13,10 +13,14 @@ class Subject extends Model
     use HasFactory;
 
     protected $fillable = [
+        'student_id',
         'subject_code',
         'subject_name',
         'units',
         'program_id',
+        'course_id',
+        'year_level',
+        'semester',
     ];
 
     public function program(): BelongsTo
@@ -24,9 +28,19 @@ class Subject extends Model
         return $this->belongsTo(Program::class);
     }
 
+    public function student(): BelongsTo
+    {
+        return $this->belongsTo(Student::class);
+    }
+
     public function sections(): HasMany
     {
         return $this->hasMany(Section::class);
+    }
+
+    public function course(): BelongsTo
+    {
+        return $this->belongsTo(Course::class);
     }
 
     public function prerequisites(): BelongsToMany
@@ -39,4 +53,3 @@ class Subject extends Model
         );
     }
 }
-

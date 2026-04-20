@@ -13,14 +13,33 @@ class Enrollment extends Model
 
     protected $fillable = [
         'student_id',
+        'course_id',
         'semester',
         'school_year',
         'status',
+        'is_locked',
+        'enrollment_date',
+        'total_units',
+        'finalized_at',
     ];
+
+    protected function casts(): array
+    {
+        return [
+            'enrollment_date' => 'date',
+            'finalized_at' => 'datetime',
+            'is_locked' => 'boolean',
+        ];
+    }
 
     public function student(): BelongsTo
     {
         return $this->belongsTo(Student::class);
+    }
+
+    public function course(): BelongsTo
+    {
+        return $this->belongsTo(Course::class);
     }
 
     public function enrollmentSubjects(): HasMany
@@ -28,4 +47,3 @@ class Enrollment extends Model
         return $this->hasMany(EnrollmentSubject::class);
     }
 }
-

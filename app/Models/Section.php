@@ -12,13 +12,20 @@ class Section extends Model
     use HasFactory;
 
     protected $fillable = [
+        'student_id',
         'subject_id',
         'section_code',
         'capacity',
         'faculty_id',
         'semester',
         'school_year',
+        'room',
     ];
+
+    public function student(): BelongsTo
+    {
+        return $this->belongsTo(Student::class);
+    }
 
     public function subject(): BelongsTo
     {
@@ -34,5 +41,9 @@ class Section extends Model
     {
         return $this->hasMany(Schedule::class);
     }
-}
 
+    public function enrollmentSubjects(): HasMany
+    {
+        return $this->hasMany(EnrollmentSubject::class);
+    }
+}

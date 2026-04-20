@@ -2,472 +2,349 @@
 
 namespace App\Http\Controllers;
 
-use App\Models\CompletedSubject;
+use App\Http\Requests\EnrollmentRequest;
+use App\Http\Resources\EnrollmentResource;
 use App\Models\Enrollment;
 use App\Models\EnrollmentSubject;
 use App\Models\Section;
 use App\Models\Student;
 use App\Models\Subject;
+use App\Services\EnrollmentService;
+use App\Services\EnrollmentWorkflowService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Collection;
+use Illuminate\Validation\Rule;
 
 class EnrollmentController extends Controller
 {
-    private const MIN_UNITS = 12;
+    public function __construct(
+        private readonly EnrollmentWorkflowService $workflowService,
+        private readonly EnrollmentService $enrollmentService,
+    ) {
+    }
 
-    private const MAX_UNITS = 24;
-
-    public function createEnrollment(Request $request): JsonResponse
+    public function index(Request $request): JsonResponse
     {
         $validated = $request->validate([
-            'student_id' => ['required', 'integer', 'exists:students,id'],
-            'semester' => ['required', 'string', 'max:50'],
-            'school_year' => ['required', 'string', 'max:20'],
+            'search' => ['nullable', 'string', 'max:255'],
+            'status' => ['nullable', 'string', 'max:50'],
         ]);
 
-        $student = Student::findOrFail($validated['student_id']);
-        if ($authCheck = $this->assertStudentOwnership($request, $student)) {
-            return $authCheck;
-        }
+        return response()->json([
+            'message' => 'Enrollments loaded successfully.',
+            'data' => $this->enrollmentService->list($validated),
+        ]);
+    }
 
-        $enrollment = Enrollment::firstOrCreate(
-            [
-                'student_id' => $student->id,
-                'semester' => $validated['semester'],
-                'school_year' => $validated['school_year'],
-                'status' => 'draft',
-            ]
-        );
+    public function store(Request $request): JsonResponse
+    {
+        $validated = $this->validateEnrollmentRecord($request);
+        $enrollment = $this->enrollmentService->createRecord($validated);
 
         return response()->json([
-            'status' => 'success',
-            'message' => 'Enrollment draft is ready',
+            'message' => 'Enrollment created successfully.',
             'data' => $enrollment,
         ], 201);
     }
 
-    public function addSubject(int $studentId, Request $request): JsonResponse
+    public function show(Enrollment $enrollment): JsonResponse
     {
-        $validated = $request->validate([
-            'subject_id' => ['required', 'integer', 'exists:subjects,id'],
-            'section_id' => ['required', 'integer', 'exists:sections,id'],
+        return response()->json([
+            'message' => 'Enrollment loaded successfully.',
+            'data' => $this->enrollmentService->show($enrollment),
         ]);
+    }
 
-        $student = Student::findOrFail($studentId);
-        if ($authCheck = $this->assertStudentOwnership($request, $student)) {
-            return $authCheck;
-        }
-
-        $enrollment = $this->getDraftEnrollment($student->id);
-        if (! $enrollment) {
-            return response()->json([
-                'status' => 'error',
-                'message' => 'No draft enrollment found. Create enrollment first.',
-            ], 422);
-        }
-
-        $subject = Subject::with('prerequisites')->findOrFail($validated['subject_id']);
-        $section = Section::with(['schedules', 'subject'])->findOrFail($validated['section_id']);
-
-        if ((int) $section->subject_id !== (int) $subject->id) {
-            return response()->json([
-                'status' => 'error',
-                'message' => 'Selected section does not belong to the given subject.',
-            ], 422);
-        }
-
-        if ($this->hasDuplicateSubject($enrollment->id, $subject->id)) {
-            return response()->json([
-                'status' => 'error',
-                'message' => 'Subject already added to enrollment.',
-            ], 422);
-        }
-
-        if ($this->isSectionFull($section->id, $section->capacity)) {
-            return response()->json([
-                'status' => 'error',
-                'message' => 'Section is full.',
-            ], 422);
-        }
-
-        if ($this->hasMissingPrerequisites($student->id, $subject)) {
-            return response()->json([
-                'status' => 'error',
-                'message' => 'Prerequisite requirements are not satisfied.',
-            ], 422);
-        }
-
-        if ($this->hasScheduleConflict($enrollment->id, $section->id)) {
-            return response()->json([
-                'status' => 'error',
-                'message' => 'Schedule conflict detected.',
-            ], 422);
-        }
-
-        $currentUnits = $this->computeTotalUnits($enrollment->id);
-        $projectedUnits = $currentUnits + (int) $subject->units;
-
-        if ($projectedUnits > self::MAX_UNITS) {
-            return response()->json([
-                'status' => 'error',
-                'message' => 'Adding this subject exceeds maximum unit limit.',
-                'data' => [
-                    'max_units' => self::MAX_UNITS,
-                    'current_units' => $currentUnits,
-                    'projected_units' => $projectedUnits,
-                ],
-            ], 422);
-        }
-
-        $enrollmentSubject = EnrollmentSubject::create([
-            'enrollment_id' => $enrollment->id,
-            'subject_id' => $subject->id,
-            'section_id' => $section->id,
-            'units' => $subject->units,
-            'status' => 'active',
-        ]);
+    public function update(Request $request, Enrollment $enrollment): JsonResponse
+    {
+        $validated = $this->validateEnrollmentRecord($request);
 
         return response()->json([
-            'status' => 'success',
-            'message' => 'Subject added to enrollment.',
-            'data' => $enrollmentSubject,
+            'message' => 'Enrollment updated successfully.',
+            'data' => $this->enrollmentService->updateRecord($enrollment, $validated),
+        ]);
+    }
+
+    public function draft(Request $request): JsonResponse
+    {
+        $validated = $this->validateWorkflowPayload($request);
+        $student = Student::query()->findOrFail($validated['student_id']);
+        $enrollment = $this->workflowService->saveDraft($student, $validated);
+
+        return response()->json([
+            'message' => 'Enrollment draft saved successfully.',
+            'data' => $enrollment,
         ], 201);
     }
 
-    public function dropSubject(int $studentId, int $subjectId, Request $request): JsonResponse
+    public function addSubjectToStudent(Request $request, Student $student): JsonResponse
     {
-        $student = Student::findOrFail($studentId);
-        if ($authCheck = $this->assertStudentOwnership($request, $student)) {
-            return $authCheck;
-        }
+        $validated = $request->validate([
+            'subject_id' => ['required', 'integer', 'exists:subjects,id'],
+            'section_id' => ['nullable', 'integer', 'exists:sections,id'],
+            'term' => ['nullable', Rule::in(['1st Term', '2nd Term'])],
+            'semester' => ['required', Rule::in(['First Semester', 'Second Semester', 'Summer'])],
+            'school_year' => ['required', 'string', 'max:20'],
+            'course_id' => ['nullable', 'integer', 'exists:courses,id'],
+            'year_level' => ['nullable', 'integer', 'min:1', 'max:4'],
+        ]);
 
-        $enrollment = $this->getDraftEnrollment($student->id);
-        if (! $enrollment) {
-            return response()->json([
-                'status' => 'error',
-                'message' => 'No draft enrollment found.',
-            ], 422);
-        }
-
-        $enrollmentSubject = EnrollmentSubject::where('enrollment_id', $enrollment->id)
-            ->where('subject_id', $subjectId)
-            ->where('status', 'active')
-            ->first();
-
-        if (! $enrollmentSubject) {
-            return response()->json([
-                'status' => 'error',
-                'message' => 'Subject not found in enrollment.',
-            ], 404);
-        }
-
-        $enrollmentSubject->update(['status' => 'dropped']);
+        $enrollment = $this->workflowService->addSubject($student, $validated);
 
         return response()->json([
-            'status' => 'success',
-            'message' => 'Subject dropped successfully.',
+            'message' => 'Subject added to the enrollment checklist successfully.',
+            'data' => $enrollment,
+        ], 201);
+    }
+
+    public function dropSubjectFromStudent(Request $request, Student $student, Subject $subject): JsonResponse
+    {
+        $validated = $request->validate([
+            'semester' => ['required', Rule::in(['First Semester', 'Second Semester', 'Summer'])],
+            'school_year' => ['required', 'string', 'max:20'],
+            'course_id' => ['nullable', 'integer', 'exists:courses,id'],
+            'year_level' => ['nullable', 'integer', 'min:1', 'max:4'],
+        ]);
+
+        $enrollment = $this->workflowService->dropSubject($student, $subject, $validated);
+
+        return response()->json([
+            'message' => 'Subject dropped from the enrollment checklist successfully.',
+            'data' => $enrollment,
         ]);
     }
 
-    public function getSubjects(int $studentId, Request $request): JsonResponse
+    public function validateSelection(Request $request, Student $student): JsonResponse
     {
-        $student = Student::findOrFail($studentId);
-        if ($authCheck = $this->assertStudentOwnership($request, $student)) {
-            return $authCheck;
-        }
-
-        $enrollment = $this->getDraftEnrollment($student->id);
-        if (! $enrollment) {
-            return response()->json([
-                'status' => 'success',
-                'data' => [],
-            ]);
-        }
-
-        $subjects = $enrollment->enrollmentSubjects()
-            ->with(['subject', 'section.schedules'])
-            ->where('status', 'active')
-            ->get();
+        $validated = $request->validate([
+            'semester' => ['required', Rule::in(['First Semester', 'Second Semester', 'Summer'])],
+            'school_year' => ['required', 'string', 'max:20'],
+            'course_id' => ['nullable', 'integer', 'exists:courses,id'],
+            'year_level' => ['nullable', 'integer', 'min:1', 'max:4'],
+        ]);
 
         return response()->json([
-            'status' => 'success',
-            'data' => $subjects,
+            'message' => 'Enrollment selection validated successfully.',
+            'data' => $this->workflowService->validateSelection($student, $validated),
         ]);
     }
 
-    public function validateEnrollment(int $studentId, Request $request): JsonResponse
+    public function computeUnits(Request $request, Student $student): JsonResponse
     {
-        $student = Student::findOrFail($studentId);
-        if ($authCheck = $this->assertStudentOwnership($request, $student)) {
-            return $authCheck;
-        }
-
-        $enrollment = $this->getDraftEnrollment($student->id);
-        if (! $enrollment) {
-            return response()->json([
-                'status' => 'error',
-                'message' => 'No draft enrollment found.',
-            ], 422);
-        }
-
-        $activeItems = $enrollment->enrollmentSubjects()
-            ->with(['subject.prerequisites', 'section.schedules'])
-            ->where('status', 'active')
-            ->get();
-
-        $errors = [];
-        $units = $activeItems->sum('units');
-
-        if ($units < self::MIN_UNITS) {
-            $errors[] = "Minimum units not met. Required: ".self::MIN_UNITS.', current: '.$units.'.';
-        }
-
-        if ($units > self::MAX_UNITS) {
-            $errors[] = "Maximum units exceeded. Allowed: ".self::MAX_UNITS.', current: '.$units.'.';
-        }
-
-        foreach ($activeItems as $item) {
-            if ($this->hasMissingPrerequisites($student->id, $item->subject)) {
-                $errors[] = 'Missing prerequisite(s) for '.$item->subject->subject_code.'.';
-            }
-
-            if ($this->isSectionFull((int) $item->section_id, (int) $item->section->capacity, $item->id)) {
-                $errors[] = 'Section '.$item->section->section_code.' is full.';
-            }
-        }
-
-        if ($this->hasInternalScheduleConflict($activeItems)) {
-            $errors[] = 'Schedule conflict exists among selected sections.';
-        }
+        $validated = $request->validate([
+            'semester' => ['required', Rule::in(['First Semester', 'Second Semester', 'Summer'])],
+            'school_year' => ['required', 'string', 'max:20'],
+            'course_id' => ['nullable', 'integer', 'exists:courses,id'],
+            'year_level' => ['nullable', 'integer', 'min:1', 'max:4'],
+        ]);
 
         return response()->json([
-            'status' => empty($errors) ? 'success' : 'error',
-            'message' => empty($errors) ? 'Enrollment is valid.' : 'Enrollment has validation issues.',
-            'data' => [
-                'is_valid' => empty($errors),
-                'errors' => $errors,
-                'units' => $units,
-                'min_units' => self::MIN_UNITS,
-                'max_units' => self::MAX_UNITS,
-            ],
+            'message' => 'Enrollment units computed successfully.',
+            'data' => $this->workflowService->computeUnits($student, $validated),
         ]);
     }
 
-    public function computeUnits(int $studentId, Request $request): JsonResponse
+    public function finalizeStudentEnrollment(Request $request, Student $student): JsonResponse
     {
-        $student = Student::findOrFail($studentId);
-        if ($authCheck = $this->assertStudentOwnership($request, $student)) {
-            return $authCheck;
-        }
-
-        $enrollment = $this->getDraftEnrollment($student->id);
-        $units = $enrollment ? $this->computeTotalUnits($enrollment->id) : 0;
+        $validated = $this->validateWorkflowPayload($request);
+        $enrollment = $this->workflowService->finalize($student, $validated);
 
         return response()->json([
-            'status' => 'success',
-            'data' => [
-                'units' => $units,
-                'min_units' => self::MIN_UNITS,
-                'max_units' => self::MAX_UNITS,
-            ],
-        ]);
-    }
-
-    public function finalizeEnrollment(int $studentId, Request $request): JsonResponse
-    {
-        $student = Student::findOrFail($studentId);
-        if ($authCheck = $this->assertStudentOwnership($request, $student)) {
-            return $authCheck;
-        }
-
-        $enrollment = $this->getDraftEnrollment($student->id);
-        if (! $enrollment) {
-            return response()->json([
-                'status' => 'error',
-                'message' => 'No draft enrollment found.',
-            ], 422);
-        }
-
-        $validation = $this->validateEnrollment($studentId, $request)->getData(true);
-        if (! ($validation['data']['is_valid'] ?? false)) {
-            return response()->json($validation, 422);
-        }
-
-        $enrollment->update(['status' => 'finalized']);
-
-        return response()->json([
-            'status' => 'success',
             'message' => 'Enrollment finalized successfully.',
             'data' => $enrollment,
         ]);
     }
 
-    public function summary(int $studentId): JsonResponse
+    public function updateWorkflow(Request $request): JsonResponse
     {
-        $student = Student::with(['user', 'program'])->findOrFail($studentId);
-        $latest = Enrollment::with(['enrollmentSubjects.subject', 'enrollmentSubjects.section.schedules'])
-            ->where('student_id', $studentId)
-            ->latest('id')
-            ->first();
+        $validated = $this->validateWorkflowPayload($request, true);
+        $enrollment = Enrollment::query()->findOrFail($validated['enrollment_id']);
+        $updated = $this->workflowService->updateDraft($enrollment, $validated);
 
         return response()->json([
-            'status' => 'success',
-            'data' => [
-                'student' => $student,
-                'enrollment' => $latest,
-                'total_units' => $latest
-                    ? $latest->enrollmentSubjects->where('status', 'active')->sum('units')
-                    : 0,
+            'message' => 'Enrollment draft updated successfully.',
+            'data' => $updated,
+        ]);
+    }
+
+    public function dropAll(Request $request): JsonResponse
+    {
+        $validated = $this->validateWorkflowPayload($request);
+        $student = Student::query()->findOrFail($validated['student_id']);
+        $enrollment = $this->workflowService->dropAll($student, $validated);
+
+        return response()->json([
+            'message' => 'Non-credited subjects were marked as dropped successfully.',
+            'data' => $enrollment,
+        ]);
+    }
+
+    public function finalize(Request $request): JsonResponse
+    {
+        $validated = $this->validateWorkflowPayload($request);
+        $student = Student::query()->findOrFail($validated['student_id']);
+        $enrollment = $this->workflowService->finalize($student, $validated);
+
+        return response()->json([
+            'message' => 'Enrollment finalized successfully.',
+            'data' => $enrollment,
+        ]);
+    }
+
+    public function sendRegistrar(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'enrollment_id' => ['required', 'integer', 'exists:enrollments,id'],
+            'remarks' => ['nullable', 'string', 'max:500'],
+        ]);
+
+        $enrollment = Enrollment::query()->findOrFail($validated['enrollment_id']);
+        $record = $this->workflowService->sendToRegistrar($enrollment, [
+            'remarks' => $validated['remarks'] ?? null,
+        ]);
+
+        return response()->json([
+            'message' => 'Enrollment sent to registrar successfully.',
+            'data' => $record->load(['student.course', 'course', 'enrollment.enrollmentSubjects.subject', 'enrollment.enrollmentSubjects.section']),
+        ], 201);
+    }
+
+    public function summary(EnrollmentRequest $request): JsonResponse
+    {
+        return response()->json([
+            'message' => 'Enrollment summary generated successfully.',
+            'data' => new EnrollmentResource($this->enrollmentService->summarize($request->validated())),
+        ]);
+    }
+
+    public function confirm(EnrollmentRequest $request): JsonResponse
+    {
+        return response()->json([
+            'message' => 'Enrollment confirmed successfully.',
+            'data' => new EnrollmentResource($this->enrollmentService->confirm($request->validated())),
+        ], 201);
+    }
+
+    public function assignSubject(Request $request, Enrollment $enrollment): JsonResponse
+    {
+        $validated = $request->validate([
+            'subject_id' => ['required', 'integer', 'exists:subjects,id'],
+            'section_id' => ['nullable', 'integer', 'exists:sections,id'],
+            'status' => ['nullable', Rule::in(['selected', 'dropped', 'credited', 'not_credited'])],
+        ]);
+
+        $subject = Subject::query()->findOrFail($validated['subject_id']);
+        $section = ! empty($validated['section_id']) ? Section::query()->findOrFail($validated['section_id']) : null;
+        $status = $validated['status'] ?? 'selected';
+
+        $item = EnrollmentSubject::query()->updateOrCreate(
+            [
+                'enrollment_id' => $enrollment->id,
+                'subject_id' => $subject->id,
             ],
-        ]);
-    }
-
-    public function allEnrollments(): JsonResponse
-    {
-        $enrollments = Enrollment::with([
-            'student.user',
-            'student.program',
-            'enrollmentSubjects.subject',
-            'enrollmentSubjects.section',
-        ])->latest('id')->get();
+            [
+                'section_id' => $section?->id,
+                'units' => $subject->units,
+                'status' => $status,
+                'credited' => $status === 'credited',
+                'dropped' => $status === 'dropped',
+            ]
+        );
 
         return response()->json([
-            'status' => 'success',
-            'data' => $enrollments,
+            'message' => 'Subject assigned to enrollment successfully.',
+            'data' => $item->load(['subject', 'section.schedules']),
+        ], 201);
+    }
+
+    public function removeSubject(Enrollment $enrollment, EnrollmentSubject $enrollmentSubject): JsonResponse
+    {
+        if ((int) $enrollmentSubject->enrollment_id !== (int) $enrollment->id) {
+            return response()->json([
+                'message' => 'Enrollment subject does not belong to this enrollment.',
+            ], 422);
+        }
+
+        $enrollmentSubject->delete();
+
+        return response()->json([
+            'message' => 'Assigned subject removed successfully.',
         ]);
     }
 
-    private function getDraftEnrollment(int $studentId): ?Enrollment
+    public function subjectPlan(Request $request, Student $student): JsonResponse
     {
-        return Enrollment::where('student_id', $studentId)
-            ->where('status', 'draft')
-            ->latest('id')
-            ->first();
+        $validated = $request->validate([
+            'semester' => ['required', Rule::in(['First Semester', 'Second Semester', 'Summer'])],
+            'school_year' => ['nullable', 'string', 'max:20'],
+            'course_id' => ['nullable', 'integer', 'exists:courses,id'],
+            'year_level' => ['nullable', 'integer', 'min:1', 'max:4'],
+        ]);
+
+        $payload = $this->workflowService->buildSubjectPlan($student, [
+            ...$validated,
+            'school_year' => $validated['school_year'] ?? now()->format('Y').'-'.now()->addYear()->format('Y'),
+        ]);
+
+        return response()->json([
+            'message' => 'Subject plan loaded successfully.',
+            'data' => $payload,
+        ]);
     }
 
-    private function hasDuplicateSubject(int $enrollmentId, int $subjectId): bool
+    public function saveSubjectPlan(Request $request, Student $student): JsonResponse
     {
-        return EnrollmentSubject::where('enrollment_id', $enrollmentId)
-            ->where('subject_id', $subjectId)
-            ->where('status', 'active')
-            ->exists();
+        $validated = $this->validateWorkflowPayload($request);
+        $status = strtoupper((string) ($validated['enrollment_status'] ?? 'DRAFT'));
+
+        $enrollment = $status === 'FINALIZED'
+            ? $this->workflowService->finalize($student, $validated)
+            : $this->workflowService->saveDraft($student, $validated);
+
+        return response()->json([
+            'message' => 'Subject plan saved successfully.',
+            'data' => $enrollment,
+        ]);
     }
 
-    private function hasMissingPrerequisites(int $studentId, Subject $subject): bool
+    public function destroy(Enrollment $enrollment): JsonResponse
     {
-        $prerequisiteIds = $subject->prerequisites->pluck('id');
+        $this->enrollmentService->deleteRecord($enrollment);
 
-        if ($prerequisiteIds->isEmpty()) {
-            return false;
-        }
-
-        $completedIds = CompletedSubject::where('student_id', $studentId)
-            ->whereIn('status', ['passed', 'completed'])
-            ->pluck('subject_id');
-
-        return $prerequisiteIds->diff($completedIds)->isNotEmpty();
+        return response()->json([
+            'message' => 'Enrollment deleted successfully.',
+        ]);
     }
 
-    private function hasScheduleConflict(int $enrollmentId, int $newSectionId): bool
+    private function validateEnrollmentRecord(Request $request): array
     {
-        $activeSectionIds = EnrollmentSubject::where('enrollment_id', $enrollmentId)
-            ->where('status', 'active')
-            ->pluck('section_id');
-
-        if ($activeSectionIds->isEmpty()) {
-            return false;
-        }
-
-        $newSchedules = Section::findOrFail($newSectionId)->schedules()->get();
-        $existingSchedules = \App\Models\Schedule::whereIn('section_id', $activeSectionIds)->get();
-
-        foreach ($newSchedules as $newSchedule) {
-            foreach ($existingSchedules as $existingSchedule) {
-                if ($newSchedule->day !== $existingSchedule->day) {
-                    continue;
-                }
-
-                if ($this->timesOverlap(
-                    (string) $newSchedule->start_time,
-                    (string) $newSchedule->end_time,
-                    (string) $existingSchedule->start_time,
-                    (string) $existingSchedule->end_time
-                )) {
-                    return true;
-                }
-            }
-        }
-
-        return false;
+        return $request->validate([
+            'student_id' => ['required', 'integer', 'exists:students,id'],
+            'course_id' => ['required', 'integer', 'exists:courses,id'],
+            'status' => ['required', 'string', 'max:50'],
+            'enrollment_date' => ['required', 'date'],
+            'semester' => ['required', 'string', 'max:50'],
+            'school_year' => ['required', 'string', 'max:20'],
+        ]);
     }
 
-    private function hasInternalScheduleConflict(Collection $items): bool
+    private function validateWorkflowPayload(Request $request, bool $requireEnrollmentId = false): array
     {
-        $schedules = $items
-            ->pluck('section.schedules')
-            ->flatten(1)
-            ->values();
-
-        for ($i = 0; $i < $schedules->count(); $i++) {
-            for ($j = $i + 1; $j < $schedules->count(); $j++) {
-                $first = $schedules[$i];
-                $second = $schedules[$j];
-
-                if ($first->day !== $second->day) {
-                    continue;
-                }
-
-                if ($this->timesOverlap(
-                    (string) $first->start_time,
-                    (string) $first->end_time,
-                    (string) $second->start_time,
-                    (string) $second->end_time
-                )) {
-                    return true;
-                }
-            }
-        }
-
-        return false;
-    }
-
-    private function timesOverlap(string $startA, string $endA, string $startB, string $endB): bool
-    {
-        return $startA < $endB && $startB < $endA;
-    }
-
-    private function isSectionFull(int $sectionId, int $capacity, ?int $excludeEnrollmentSubjectId = null): bool
-    {
-        $query = EnrollmentSubject::where('section_id', $sectionId)
-            ->where('status', 'active');
-
-        if ($excludeEnrollmentSubjectId) {
-            $query->where('id', '!=', $excludeEnrollmentSubjectId);
-        }
-
-        $count = $query->count();
-
-        return $count >= $capacity;
-    }
-
-    private function computeTotalUnits(int $enrollmentId): int
-    {
-        return (int) EnrollmentSubject::where('enrollment_id', $enrollmentId)
-            ->where('status', 'active')
-            ->sum('units');
-    }
-
-    private function assertStudentOwnership(Request $request, Student $student): ?JsonResponse
-    {
-        if ($request->user()?->role === 'student' && (int) $student->user_id !== (int) $request->user()->id) {
-            return response()->json([
-                'status' => 'error',
-                'message' => 'You are not allowed to access this student record.',
-            ], 403);
-        }
-
-        return null;
+        return $request->validate([
+            'enrollment_id' => [$requireEnrollmentId ? 'required' : 'nullable', 'integer', 'exists:enrollments,id'],
+            'student_id' => ['required', 'integer', 'exists:students,id'],
+            'course_id' => ['nullable', 'integer', 'exists:courses,id'],
+            'year_level' => ['nullable', 'integer', 'min:1', 'max:4'],
+            'semester' => ['required', Rule::in(['First Semester', 'Second Semester', 'Summer'])],
+            'school_year' => ['required', 'string', 'max:20'],
+            'enrollment_status' => ['nullable', 'string', 'max:50'],
+            'assignments' => ['required', 'array'],
+            'assignments.*.subject_id' => ['required', 'integer', 'exists:subjects,id', 'distinct'],
+            'assignments.*.checked' => ['required', 'boolean'],
+            'assignments.*.status' => ['required', Rule::in(['credited', 'selected', 'not_credited', 'dropped'])],
+            'assignments.*.section_id' => ['nullable', 'integer', 'exists:sections,id'],
+            'assignments.*.term' => ['nullable', Rule::in(['1st Term', '2nd Term'])],
+            'assignments.*.room' => ['nullable', 'string', 'max:100'],
+        ]);
     }
 }
-

@@ -14,9 +14,20 @@ class EnrollmentSubject extends Model
         'enrollment_id',
         'subject_id',
         'section_id',
+        'term',
         'units',
         'status',
+        'credited',
+        'dropped',
     ];
+
+    protected function casts(): array
+    {
+        return [
+            'credited' => 'boolean',
+            'dropped' => 'boolean',
+        ];
+    }
 
     public function enrollment(): BelongsTo
     {
@@ -33,4 +44,3 @@ class EnrollmentSubject extends Model
         return $this->belongsTo(Section::class);
     }
 }
-

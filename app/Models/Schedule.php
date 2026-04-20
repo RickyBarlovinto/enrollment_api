@@ -11,10 +11,13 @@ class Schedule extends Model
     use HasFactory;
 
     protected $fillable = [
+        'student_id',
         'section_id',
         'day',
         'start_time',
         'end_time',
+        'duration_minutes',
+        'session',
         'room',
     ];
 
@@ -22,5 +25,9 @@ class Schedule extends Model
     {
         return $this->belongsTo(Section::class);
     }
-}
 
+    public function student(): BelongsTo
+    {
+        return $this->belongsTo(Student::class);
+    }
+}
